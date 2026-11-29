@@ -300,14 +300,16 @@ tr.tot td{background:var(--pri-soft);font-weight:800}
 /* =====================================================================
    دفتر القسم – نسخة المدير – غلوج يوسف
    بيانات مثال واضحة للتجربة — تُستبدل ببيانات المؤسسة الحقيقية من داخل
-   البرنامج (إضافة / استيراد / تعديل). الحفظ داخل الجلسة + نسخة احتياطية
-   JSON تُصدَّر وتُستورد من جهاز المدير.
+   البرنامج (إضافة / استيراد / تعديل). الحفظ دائم في localStorage بمفتاح
+   daftar_qism_v1: تُحمَّل البيانات عند الفتح وتُحفظ تلقائياً عند كل تعديل،
+   مع نسخ احتياطية داخلية (آخر 20 نسخة) قابلة للاستعادة من الإعدادات،
+   ونسخة JSON تُصدَّر وتُستورد من جهاز المدير.
 ===================================================================== */
 "use strict";
 var $ = function(id){ return document.getElementById(id); };
 function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];}); }
 function toast(msg){ var t=$("toast"); t.textContent=msg; t.classList.add("show"); setTimeout(function(){t.classList.remove("show");},2600); }
-function markDirty(){ $("saveState").textContent="حُفظ في الجلسة ✓"; }
+/* markDirty وسائر دوال الحفظ الدائم معرّفة أسفل تعريف الحالة (قسم «الحفظ الدائم») */
 
 /* ---------------- الحالة العامة ---------------- */
 var DB = {
@@ -392,6 +394,96 @@ var DB = {
 var LEVELS=["الأولى","الثانية","الثالثة","الرابعة","الخامسة"];
 var nextId={staff:100,student:100,section:100,book:100,cal:100,circ:100,sabs:100,stuabs:100,beh:100};
 
+/* ---------------- الحفظ الدائم (localStorage) ----------------
+   المفتاح الرئيسي: daftar_qism_v1 — تُحمَّل البيانات منه عند الفتح،
+   ويُحفظ كل تعديل تلقائياً عبر markDirty(). النسخ الداخلية في
+   daftar_qism_v1_backups (آخر 20 نسخة) وتُستعاد من صفحة الإعدادات.
+   لافتة الحفظ لا تتغيّر إلا بعد كتابة فعلية ناجحة في التخزين
+   والتحقق منها بقراءتها من جديد. */
+var LS_KEY="daftar_qism_v1";
+var LS_BK_KEY="daftar_qism_v1_backups";
+var lastSaveAt=null;
+function snapshotData(){
+  return { app:"daftar-qism-director", version:1, savedAt:new Date().toISOString(),
+    school:DB.school, users:DB.users, staff:DB.staff, sections:DB.sections, students:DB.students,
+    staffAbs:DB.staffAbs, stuAbs:DB.stuAbs, behavior:DB.behavior, books:DB.books,
+    calendar:DB.calendar, circulars:DB.circulars, geminiKey:DB.geminiKey, nextId:nextId };
+}
+function recomputeNextId(){
+  function mx(arr){ var m=100; (arr||[]).forEach(function(x){ if(x && typeof x.id==="number" && x.id>m) m=x.id; }); return m; }
+  nextId={staff:mx(DB.staff),student:mx(DB.students),section:mx(DB.sections),book:mx(DB.books),cal:mx(DB.calendar),circ:mx(DB.circulars),sabs:mx(DB.staffAbs),stuabs:mx(DB.stuAbs),beh:mx(DB.behavior)};
+}
+function applyData(d){
+  if(!d) return false;
+  ["school","users","staff","sections","students","staffAbs","stuAbs","behavior","books","calendar","circulars","geminiKey"].forEach(function(k){ if(d[k]!=null) DB[k]=d[k]; });
+  if(d.nextId) nextId=d.nextId; else recomputeNextId();
+  return true;
+}
+function readBackups(){
+  try{ var raw=localStorage.getItem(LS_BK_KEY); var arr=raw?JSON.parse(raw):[]; return Array.isArray(arr)?arr:[]; }
+  catch(e){ return []; }
+}
+function pushBackup(snap){
+  try{
+    var str=JSON.stringify(snap);
+    var arr=readBackups();
+    if(arr.length && JSON.stringify(arr[0].data)===str) return;
+    arr.unshift({at:snap.savedAt, data:snap});
+    arr=arr.slice(0,20);
+    try{ localStorage.setItem(LS_BK_KEY, JSON.stringify(arr)); }
+    catch(e){ try{ localStorage.setItem(LS_BK_KEY, JSON.stringify(arr.slice(0,10))); }catch(e2){} }
+  }catch(e){}
+}
+function fmtSaveTime(d){ return d.toLocaleTimeString("ar-DZ",{hour:"2-digit",minute:"2-digit",second:"2-digit"}); }
+function showSavedBanner(){
+  var el=$("saveState"); if(!el||!lastSaveAt) return;
+  el.textContent="حُفظ في الجهاز ✓ — آخر حفظ "+fmtSaveTime(lastSaveAt);
+}
+function saveDB(){
+  try{
+    var snap=snapshotData();
+    var str=JSON.stringify(snap);
+    localStorage.setItem(LS_KEY, str);
+    if(localStorage.getItem(LS_KEY)!==str) throw new Error("verify-failed");
+    lastSaveAt=new Date();
+    showSavedBanner();
+    pushBackup(snap);
+    return true;
+  }catch(e){
+    var el=$("saveState"); if(el) el.textContent="تعذّر الحفظ في الجهاز ⚠";
+    return false;
+  }
+}
+function markDirty(){
+  if(!saveDB()) toast("تعذّر الحفظ الدائم في تخزين المتصفح — صدّر نسخة احتياطية JSON من الإعدادات حتى لا تضيع بياناتك.");
+}
+function loadDB(){
+  try{
+    var raw=localStorage.getItem(LS_KEY);
+    if(!raw) return false;
+    var d=JSON.parse(raw);
+    if(!d || (d.app && d.app!=="daftar-qism-director")) return false;
+    if(!applyData(d)) return false;
+    if(d.savedAt){ var dt=new Date(d.savedAt); if(!isNaN(dt.getTime())) lastSaveAt=dt; }
+    return true;
+  }catch(e){ return false; }
+}
+function restoreBackup(idx){
+  var arr=readBackups();
+  var bk=arr[idx];
+  if(!bk || !bk.data){ toast("هذه النسخة الداخلية غير متاحة"); return; }
+  saveDB(); /* الحالة الحالية تُحفظ أولاً كأحدث نسخة، فالاستعادة نفسها قابلة للتراجع */
+  applyData(JSON.parse(JSON.stringify(bk.data)));
+  if(saveDB()){
+    buildNav(); refresh();
+    toast("تمت استعادة النسخة الداخلية المحفوظة بتاريخ "+new Date(bk.at).toLocaleString("ar-DZ"));
+  } else {
+    toast("تعذّرت كتابة النسخة المستعادة في التخزين");
+  }
+}
+/* تحميل البيانات المحفوظة عند الفتح — قبل أي شاشة */
+if(loadDB()) showSavedBanner();
+
 /* ---------------- أدوات حسابية ---------------- */
 function staffName(id){ var s=DB.staff.find(function(x){return x.id===id;}); return s? s.last+" "+s.first : "—"; }
 function sectionName(id){ var s=DB.sections.find(function(x){return x.id===id;}); return s? "السنة "+s.level+" — فوج "+s.name : "—"; }
@@ -438,6 +530,7 @@ function doRegister(ev){
   var isFirst = DB.users.length===0;
   var u={ id:Date.now(), name:name, user:user, role: isFirst? "مدير المؤسسة":role, pass:hashPw(pass), created:new Date().toISOString().slice(0,10) };
   DB.users.push(u); DB.session={user:u.user, guest:false};
+  saveDB();
   enterApp(); toast(isFirst? "مرحباً "+name+" — حسابك هو حساب مدير المؤسسة (الأول على الجهاز)" : "تم إنشاء الحساب، مرحباً "+name);
   return false;
 }
@@ -1325,10 +1418,18 @@ function delUser(user){ DB.users=DB.users.filter(function(u){return u.user!==use
 /* ================= الإعدادات ================= */
 VIEWS.settings=function(el){
   var u=currentUser();
+  var bks=readBackups();
+  var bkRows = bks.length? bks.map(function(b,i){ var d=b.data||{};
+      return '<div class="list-item"><span class="dot" style="background:var(--pri)"></span><div style="flex:1;min-width:160px"><b>'+esc(new Date(b.at).toLocaleString("ar-DZ"))+'</b><div class="mini">تلاميذ: '+((d.students||[]).length)+' · طاقم: '+((d.staff||[]).length)+' · أفواج: '+((d.sections||[]).length)+' · حسابات: '+((d.users||[]).length)+'</div></div><button class="btn sm" onclick="restoreBackup('+i+')">استعادة هذه النسخة</button></div>';
+    }).join("") : '<div class="empty">لا نسخ داخلية بعد — تُنشأ تلقائياً مع أول تعديل يُحفظ.</div>';
+  var lastSaveTxt = lastSaveAt? new Date(lastSaveAt).toLocaleString("ar-DZ") : "لا حفظ بعد في هذا الجهاز";
   el.innerHTML='<div class="grid g2">'
-   +'<div class="card"><h3>النسخ الاحتياطي والاستيراد</h3><p class="sub">صدّر نسخة كاملة من بيانات المؤسسة (الطاقم، التلاميذ، الأفواج، الغيابات، الكتب، الرزنامة، الحسابات) في ملف JSON، واستوردها على أي جهاز لاسترجاع كل شيء.</p>'
+   +'<div class="card"><h3>النسخ الاحتياطي والاستيراد</h3><p class="sub">بياناتك محفوظة دائماً في هذا المتصفح وتُحفظ تلقائياً عند كل تعديل — آخر حفظ: <b>'+esc(lastSaveTxt)+'</b>. وصدّر أيضاً نسخة كاملة من بيانات المؤسسة (الطاقم، التلاميذ، الأفواج، الغيابات، الكتب، الرزنامة، الحسابات) في ملف JSON، واستوردها على أي جهاز لاسترجاع كل شيء.</p>'
    +'<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px"><button class="btn pri" onclick="exportBackup()">تصدير النسخة الاحتياطية (JSON)</button>'
    +'<label class="btn" style="margin:0">استيراد نسخة<input type="file" accept=".json" style="display:none" onchange="importBackup(this)"></label></div>'
+   +'<div class="sec-head"><h3 style="font-size:16px">النسخ الاحتياطية الداخلية — آخر 20 نسخة</h3><span class="line"></span></div>'
+   +'<p class="sub">تُحفظ نسخة داخلية تلقائياً عند كل تعديل. الاستعادة تستبدل البيانات الحالية بالنسخة المختارة، وتُحفظ حالتك الحالية قبلها كأحدث نسخة حتى يمكنك التراجع.</p>'
+   +'<div style="margin-top:8px;max-height:340px;overflow-y:auto">'+bkRows+'</div>'
    +'<div class="sec-head"><h3 style="font-size:16px">تصدير سريع</h3><span class="line"></span></div>'
    +'<div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn sm" onclick="exportStaffCSV()">قائمة الطاقم CSV</button><button class="btn sm" onclick="exportStudentsCSV()">قوائم التلاميذ CSV</button><button class="btn sm" onclick="exportRegisterCSV()">ملخص الدفتر الإحصائي CSV</button></div></div>'
    +'<div class="card"><h3>الذكاء الاصطناعي (Gemini)</h3><p class="sub">مفتاح Gemini المجاني يُدخل هنا ويبقى على جهازك فقط ويُرسل في ترويسة الطلب فقط. يُستخدم لمساعد الصياغة الإدارية داخل البرنامج.</p>'
@@ -1356,17 +1457,18 @@ function importBackup(input){
       var d=JSON.parse(String(r.result));
       if(d.app!=="daftar-qism-director") throw new Error("bad");
       ["school","staff","sections","students","staffAbs","stuAbs","behavior","books","calendar","circulars","users"].forEach(function(k){ if(d[k]) DB[k]=d[k]; });
+      recomputeNextId();
       markDirty(); buildNav(); refresh(); toast("تم استيراد النسخة الاحتياطية واسترجاع البيانات");
     }catch(e){ toast("الملف غير صالح — اختر نسخة احتياطية صحيحة من البرنامج"); }
   };
   r.readAsText(f);
 }
-function saveGeminiKey(){ DB.geminiKey=$("gemKey").value.trim(); $("gemMsg").textContent= DB.geminiKey? "حُفظ المفتاح على هذا الجهاز (في ذاكرة الجلسة)." : "تم مسح المفتاح."; }
+function saveGeminiKey(){ DB.geminiKey=$("gemKey").value.trim(); var ok=saveDB(); $("gemMsg").textContent= !ok? "تعذّر حفظ المفتاح في تخزين الجهاز — حاول من جديد." : (DB.geminiKey? "حُفظ المفتاح على هذا الجهاز (حفظ دائم في تخزين هذا المتصفح، ولا يغادر جهازك إلا في ترويسة طلبات Google)." : "تم مسح المفتاح من الجهاز."); }
 function testGemini(){
   var key=$("gemKey").value.trim(); var msg=$("gemMsg"); var btn=$("gemTestBtn");
   if(key.length<20){ msg.textContent="أدخل مفتاحاً صالحاً (20 حرفاً على الأقل) قبل الاختبار."; return; }
-  DB.geminiKey=key; btn.disabled=true; btn.textContent="جارٍ الاختبار…"; msg.textContent="يتصل بـ Google (مهلة 30 ثانية لكل نموذج)…";
-  var models=["gemini-3.8-flash","gemini-3.6-flash","gemini-3.5-flash-lite"];
+  DB.geminiKey=key; saveDB(); btn.disabled=true; btn.textContent="جارٍ الاختبار…"; msg.textContent="يتصل بـ Google (مهلة 30 ثانية لكل نموذج)…";
+  var models=["gemini-3.8-flash","gemini-3.5-flash-lite"];
   function finish(ok,text){ btn.disabled=false; btn.textContent="اختبار الاتصال"; msg.textContent=text; }
   function tryModel(i){
     if(i>=models.length){ finish(false,"تعذّر الاتصال بكل النماذج — تحقق من المفتاح والإنترنت ثم أعد المحاولة."); return; }
